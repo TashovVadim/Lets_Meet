@@ -24,10 +24,10 @@ jobs:
         with:
           node-version: 20
           cache: npm
-          cache-dependency-path: mobile/package-lock.json
+          cache-dependency-path: let-meet/mobile/package-lock.json
 
       - name: Install dependencies
-        working-directory: mobile
+        working-directory: let-meet/mobile
         run: npm ci
 
       - name: Check API_URL variable is set
@@ -44,7 +44,6 @@ jobs:
         run: |
           REPO_NAME="${GITHUB_REPOSITORY#*/}"
           OWNER="${GITHUB_REPOSITORY%/*}"
-          # Site at https://<owner>.github.io/<repo>/; root only for <owner>.github.io repos
           if [ "$REPO_NAME" = "${OWNER}.github.io" ]; then
             echo "path=" >> "$GITHUB_OUTPUT"
           else
@@ -52,7 +51,7 @@ jobs:
           fi
 
       - name: Patch app.json baseUrl (GitHub Pages sub-path)
-        working-directory: mobile
+        working-directory: let-meet/mobile
         env:
           BASE_PATH: ${{ steps.base.outputs.path }}
         run: |
@@ -66,17 +65,17 @@ jobs:
           "
 
       - name: Export web build
-        working-directory: mobile
+        working-directory: let-meet/mobile
         env:
           EXPO_PUBLIC_API_URL: ${{ vars.API_URL }}
         run: npx expo export --platform web
 
       - name: Verify build output
-        run: test -f mobile/dist/index.html
+        run: test -f let-meet/mobile/dist/index.html
 
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: mobile/dist
+          path: let-meet/mobile/dist
 
   deploy:
     needs: build
