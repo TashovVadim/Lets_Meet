@@ -1,0 +1,16 @@
+# Dev-настройки: автоматические миграции и hot-reload.
+# Docker Compose подхватывает этот файл автоматически:
+#   docker compose up
+# Прод-запуск без override:
+#   docker compose -f docker-compose.yml up -d
+services:
+  backend:
+    # ENTRYPOINT образа — уже ./entrypoint.sh, поэтому в command
+    # передаются только доп. аргументы для uvicorn (см. entrypoint.sh).
+    command: ["--reload"]
+    volumes:
+      # Hot-reload исходников без пересборки образа
+      - ./backend/app:/code/app
+      - ./backend/alembic:/code/alembic
+      - ./backend/alembic.ini:/code/alembic.ini
+      - ./backend/entrypoint.sh:/code/entrypoint.sh

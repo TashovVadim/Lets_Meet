@@ -1,0 +1,764 @@
+     1→"""Meetings API: list, create, detail, place voting."""
+     2→
+     3→from fastapi import APIRouter, HTTPException, Query, status
+     4→from sqlalchemy import select
+     5→from sqlalchemy.orm import selectinload
+     6→
+     7→from app.api.deps import CurrentUser, DbSession
+     8→from app.models.enums import InviteStatus, MeetingStatus, ParticipantRole
+     9→from app.models.meeting import Meeting, MeetingParticipant
+    10→from app.models.place import PlaceOption, PlaceVote
+    11→from app.models.time import TimeOption, TimeVote
+    12→from app.models.user import User
+    13→from app.schemas.meeting import (
+    14→    MeetingCreateIn,
+    15→    MeetingRead,
+    16→    MeetingShort,
+    17→    PlaceOptionIn,
+    18→    RespondIn,
+    19→    TimeOptionIn,
+    20→    PlaceOptionRead,
+    21→)
+    22→from app.schemas.user import UserBrief
+    23→
+    24→router = APIRouter(prefix="/meetings", tags=["meetings"])
+    25→
+    26→# Which statuses belong to which list tab.
+    27→SCOPE_STATUSES: dict[str, list[MeetingStatus]] = {
+    28→    "upcoming": [MeetingStatus.voting, MeetingStatus.scheduled],
+    29→    "past": [MeetingStatus.past, MeetingStatus.cancelled],
+    30→}
+    31→
+    32→
+    33→async def load_meeting_detail(db, meeting_id: int) -> Meeting | None:
+    34→    """Fetch one meeting with all collections eagerly loaded."""
+    35→    stmt = (
+    36→        select(Meeting)
+    37→        .where(Meeting.id == meeting_id)
+    38→        .options(
+    39→            selectinload(Meeting.organizer),
+    40→            selectinload(Meeting.participants).selectinload(MeetingParticipant.user),
+    41→            selectinload(Meeting.place_options).selectinload(PlaceOption.votes),
+    42→            selectinload(Meeting.time_options).selectinload(TimeOption.votes),
+    43→            selectinload(Meeting.selected_place),
+    44→            selectinload(Meeting.selected_time),
+    45→        )
+    46→    )
+    47→    return (await db.execute(stmt)).scalar_one_or_none()
+    48→
+    49→
+    50→@router.post("", response_model=MeetingRead, status_code=status.HTTP_201_CREATED)
+    51→async def create_meeting(
+    52→    payload: MeetingCreateIn,
+    53→    db: DbSession,
+    54→    user: CurrentUser,
+    55→) -> MeetingRead:
+    56→    """Create a meeting and start the voting.
+    57→
+    58→    The organizer is added as a participant automatically; invited users
+    59→    get member participants (pending invitations). Initial place/time
+    60→    options are attributed to the organizer.
+    61→    """
+    62→    # Validate participants
+    63→    unique_ids = list(dict.fromkeys(payload.participant_ids))
+    64→    if unique_ids:
+    65→        found = (
+    66→            await db.execute(select(User.id).where(User.id.in_(unique_ids)))
+    67→        ).scalars().all()
+    68→        missing = set(unique_ids) - set(found)
+    69→        if missing:
+    70→            raise HTTPException(
+    71→                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+    72→                detail=f"Пользователи не найдены: {sorted(missing)}",
+    73→            )
+    74→
+    75→    meeting = Meeting(
+    76→        title=payload.title.strip(),
+    77→        description=payload.description,
+    78→        status=MeetingStatus.voting,
+    79→        organizer_id=user.id,
+    80→        allow_suggestions=payload.allow_suggestions,
+    81→    )
+    82→    db.add(meeting)
+    83→    await db.flush()
+    84→
+    85→    db.add(
+    86→        MeetingParticipant(
+    87→            meeting_id=meeting.id,
+    88→            user_id=user.id,
+    89→            role=ParticipantRole.organizer,
+    90→            invite_status=InviteStatus.accepted,
+    91→        )
+    92→    )
+    93→    for uid in unique_ids:
+    94→        if uid == user.id:
+    95→            continue
+    96→        db.add(
+    97→            MeetingParticipant(
+    98→                meeting_id=meeting.id,
+    99→                user_id=uid,
+   100→                role=ParticipantRole.member,
+   101→                invite_status=InviteStatus.pending,
+   102→            )
+   103→        )
+   104→
+   105→    for option in payload.place_options:
+   106→        db.add(
+   107→            PlaceOption(
+   108→                meeting_id=meeting.id,
+   109→                name=option.name.strip(),
+   110→                category=option.category,
+   111→                address=option.address,
+   112→                proposed_by=user.id,
+   113→            )
+   114→        )
+   115→    for option in payload.time_options:
+   116→        db.add(
+   117→            TimeOption(
+   118→                meeting_id=meeting.id,
+   119→                start_at=option.start_at,
+   120→                proposed_by=user.id,
+   121→            )
+   122→        )
+   123→
+   124→    await db.commit()
+   125→
+   126→    loaded = await load_meeting_detail(db, meeting.id)
+   127→    assert loaded is not None
+   128→    return build_meeting_read(loaded, user)
+   129→
+   130→
+   131→async def get_membership(db, meeting_id: int, user_id: int) -> MeetingParticipant:
+   132→    """Return the participant row or 404 if the user is not in the meeting."""
+   133→    membership = (
+   134→        await db.execute(
+   135→            select(MeetingParticipant).where(
+   136→                MeetingParticipant.meeting_id == meeting_id,
+   137→                MeetingParticipant.user_id == user_id,
+   138→            )
+   139→        )
+   140→    ).scalar_one_or_none()
+   141→    if membership is None:
+   142→        raise HTTPException(
+   143→            status_code=status.HTTP_404_NOT_FOUND,
+   144→            detail="Встреча не найдена",
+   145→        )
+   146→    return membership
+   147→
+   148→
+   149→def build_meeting_read(meeting: Meeting, user: User) -> MeetingRead:
+   150→    """Serialize a fully-loaded meeting (see load_meeting_detail)."""
+   151→    place_options = [
+   152→        PlaceOptionRead(
+   153→            id=o.id,
+   154→            name=o.name,
+   155→            category=o.category,
+   156→            photo_url=o.photo_url,
+   157→            address=o.address,
+   158→            latitude=o.latitude,
+   159→            longitude=o.longitude,
+   160→            proposed_by=o.proposed_by,
+   161→            vote_count=len(o.votes),
+   162→            voted_by_me=any(v.user_id == user.id for v in o.votes),
+   163→        )
+   164→        for o in sorted(meeting.place_options, key=lambda x: x.created_at)
+   165→    ]
+   166→    time_options = [
+   167→        {
+   168→            "id": o.id,
+   169→            "start_at": o.start_at,
+   170→            "proposed_by": o.proposed_by,
+   171→            "vote_count": len(o.votes),
+   172→            "voted_by_me": any(v.user_id == user.id for v in o.votes),
+   173→        }
+   174→        for o in sorted(meeting.time_options, key=lambda x: x.created_at)
+   175→    ]
+   176→    # В подсчёт голосов идут только те, кто принял приглашение
+   177→    # (организатор всегда accepted); declined/pending не считаются.
+   178→    active = [p for p in meeting.participants if p.invite_status == InviteStatus.accepted]
+   179→    active_ids = {p.user_id for p in active}
+   180→    voted_ids = {v.user_id for o in meeting.place_options for v in o.votes} | {
+   181→        v.user_id for o in meeting.time_options for v in o.votes
+   182→    }
+   183→    return MeetingRead(
+   184→        id=meeting.id,
+   185→        title=meeting.title,
+   186→        description=meeting.description,
+   187→        status=meeting.status,
+   188→        organizer=UserBrief.model_validate(meeting.organizer),
+   189→        allow_suggestions=meeting.allow_suggestions,
+   190→        participants=[
+   191→            {
+   192→                "id": p.id,
+   193→                "user": UserBrief.model_validate(p.user),
+   194→                "role": p.role,
+   195→                "invite_status": p.invite_status,
+   196→            }
+   197→            for p in meeting.participants
+   198→        ],
+   199→        place_options=place_options,
+   200→        time_options=time_options,
+   201→        selected_place_id=meeting.selected_place_id,
+   202→        selected_time_id=meeting.selected_time_id,
+   203→        created_at=meeting.created_at,
+   204→        votes_count=len(voted_ids & active_ids),
+   205→        votes_total=len(active),
+   206→    )
+   207→
+   208→
+   209→def _accepted_or_forbidden(membership: MeetingParticipant) -> None:
+   210→    """Voting is only allowed for those who accepted the invitation."""
+   211→    if membership.invite_status != InviteStatus.accepted:
+   212→        raise HTTPException(
+   213→            status_code=status.HTTP_403_FORBIDDEN,
+   214→            detail="Сначала прими приглашение",
+   215→        )
+   216→
+   217→
+   218→def build_meeting_short(meeting: Meeting) -> MeetingShort:
+   219→    """Serialize a fully-loaded meeting for list-like screens."""
+   220→    active = [p for p in meeting.participants if p.invite_status == InviteStatus.accepted]
+   221→    active_ids = {p.user_id for p in active}
+   222→    voted_ids = {v.user_id for o in meeting.place_options for v in o.votes} | {
+   223→        v.user_id for o in meeting.time_options for v in o.votes
+   224→    }
+   225→    return MeetingShort(
+   226→        id=meeting.id,
+   227→        title=meeting.title,
+   228→        status=meeting.status,
+   229→        participants_count=len(active),
+   230→        votes_count=len(voted_ids & active_ids),
+   231→        votes_total=len(active),
+   232→        selected_place_name=(
+   233→            meeting.selected_place.name if meeting.selected_place else None
+   234→        ),
+   235→        selected_time=meeting.selected_time.start_at if meeting.selected_time else None,
+   236→        participants=[UserBrief.model_validate(p.user) for p in active],
+   237→    )
+   238→
+   239→
+   240→@router.get("/invitations", response_model=list[MeetingShort])
+   241→async def list_invitations(
+   242→    db: DbSession,
+   243→    user: CurrentUser,
+   244→) -> list[MeetingShort]:
+   245→    """Meetings the current user was invited to and has not answered yet."""
+   246→    stmt = (
+   247→        select(Meeting)
+   248→        .join(MeetingParticipant, MeetingParticipant.meeting_id == Meeting.id)
+   249→        .where(
+   250→            MeetingParticipant.user_id == user.id,
+   251→            MeetingParticipant.invite_status == InviteStatus.pending,
+   252→            Meeting.status == MeetingStatus.voting,
+   253→        )
+   254→        .options(
+   255→            selectinload(Meeting.organizer),
+   256→            selectinload(Meeting.participants).selectinload(MeetingParticipant.user),
+   257→            selectinload(Meeting.place_options).selectinload(PlaceOption.votes),
+   258→            selectinload(Meeting.time_options).selectinload(TimeOption.votes),
+   259→            selectinload(Meeting.selected_place),
+   260→            selectinload(Meeting.selected_time),
+   261→        )
+   262→        .order_by(Meeting.created_at.desc())
+   263→    )
+   264→    meetings = (await db.execute(stmt)).scalars().unique().all()
+   265→    return [build_meeting_short(meeting) for meeting in meetings]
+   266→
+   267→
+   268→@router.post("/{meeting_id}/respond", response_model=MeetingRead)
+   269→async def respond_to_invitation(
+   270→    meeting_id: int,
+   271→    payload: RespondIn,
+   272→    db: DbSession,
+   273→    user: CurrentUser,
+   274→) -> MeetingRead:
+   275→    """Accept or decline a pending invitation."""
+   276→    membership = await get_membership(db, meeting_id, user.id)
+   277→    if membership.role == ParticipantRole.organizer:
+   278→        raise HTTPException(
+   279→            status_code=status.HTTP_409_CONFLICT,
+   280→            detail="Организатор не отвечает на приглашение",
+   281→        )
+   282→    if membership.invite_status != InviteStatus.pending:
+   283→        raise HTTPException(
+   284→            status_code=status.HTTP_409_CONFLICT,
+   285→            detail="Ответ на это приглашение уже дан",
+   286→        )
+   287→
+   288→    membership.invite_status = (
+   289→        InviteStatus.accepted if payload.response == "accepted" else InviteStatus.declined
+   290→    )
+   291→    await db.commit()
+   292→    db.expire_all()
+   293→    meeting = await load_meeting_with_option_votes(db, meeting_id)
+   294→    if meeting is None:
+   295→        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Встреча не найдена")
+   296→    return build_meeting_read(meeting, user)
+   297→
+   298→
+   299→@router.get("/{meeting_id}", response_model=MeetingRead)
+   300→async def get_meeting(
+   301→    meeting_id: int,
+   302→    db: DbSession,
+   303→    user: CurrentUser,
+   304→) -> MeetingRead:
+   305→    """Full meeting card. Only participants can see the meeting."""
+   306→    await get_membership(db, meeting_id, user.id)
+   307→    meeting = await load_meeting_detail(db, meeting_id)
+   308→    if meeting is None:
+   309→        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Встреча не найдена")
+   310→    return build_meeting_read(meeting, user)
+   311→
+   312→
+   313→async def load_place_option_with_votes(db, option_id: int) -> PlaceOption | None:
+   314→    stmt = (
+   315→        select(PlaceOption)
+   316→        .where(PlaceOption.id == option_id)
+   317→        .options(selectinload(PlaceOption.votes))
+   318→    )
+   319→    return (await db.execute(stmt)).scalar_one_or_none()
+   320→
+   321→
+   322→async def load_meeting_with_option_votes(db, meeting_id: int) -> Meeting | None:
+   323→    stmt = (
+   324→        select(Meeting)
+   325→        .where(Meeting.id == meeting_id)
+   326→        .options(
+   327→            selectinload(Meeting.organizer),
+   328→            selectinload(Meeting.participants).selectinload(MeetingParticipant.user),
+   329→            selectinload(Meeting.place_options).selectinload(PlaceOption.votes),
+   330→            selectinload(Meeting.time_options).selectinload(TimeOption.votes),
+   331→            selectinload(Meeting.selected_place),
+   332→            selectinload(Meeting.selected_time),
+   333→        )
+   334→    )
+   335→    return (await db.execute(stmt)).scalar_one_or_none()
+   336→
+   337→
+   338→@router.post("/{meeting_id}/place-options", response_model=MeetingRead, status_code=status.HTTP_201_CREATED)
+   339→async def add_place_option(
+   340→    meeting_id: int,
+   341→    payload: PlaceOptionIn,
+   342→    db: DbSession,
+   343→    user: CurrentUser,
+   344→) -> MeetingRead:
+   345→    """Propose an extra place option (organizer or when suggestions allowed)."""
+   346→    membership = await get_membership(db, meeting_id, user.id)
+   347→    _accepted_or_forbidden(membership)
+   348→    meeting = await load_meeting_with_option_votes(db, meeting_id)
+   349→    if meeting is None:
+   350→        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Встреча не найдена")
+   351→    if meeting.status != MeetingStatus.voting:
+   352→        raise HTTPException(
+   353→            status_code=status.HTTP_409_CONFLICT,
+   354→            detail="Встреча уже не в статусе голосования",
+   355→        )
+   356→    if meeting.selected_place_id is not None:
+   357→        raise HTTPException(
+   358→            status_code=status.HTTP_409_CONFLICT,
+   359→            detail="Голосование за место уже закрыто",
+   360→        )
+   361→    if membership.role != ParticipantRole.organizer and not meeting.allow_suggestions:
+   362→        raise HTTPException(
+   363→            status_code=status.HTTP_403_FORBIDDEN,
+   364→            detail="Организатор запретил предлагать свои варианты",
+   365→        )
+   366→
+   367→    db.add(
+   368→        PlaceOption(
+   369→            meeting_id=meeting_id,
+   370→            name=payload.name.strip(),
+   371→            category=payload.category,
+   372→            address=payload.address,
+   373→            proposed_by=user.id,
+   374→        )
+   375→    )
+   376→    await db.commit()
+   377→    db.expire_all()  # identity map кэширует коллекции — сбрасываем
+   378→    meeting = await load_meeting_with_option_votes(db, meeting_id)
+   379→    assert meeting is not None
+   380→    return build_meeting_read(meeting, user)
+   381→
+   382→
+   383→def _voting_or_conflict(meeting: Meeting) -> None:
+   384→    if meeting.status != MeetingStatus.voting:
+   385→        raise HTTPException(
+   386→            status_code=status.HTTP_409_CONFLICT,
+   387→            detail="Голосование закрыто",
+   388→        )
+   389→
+   390→
+   391→@router.post("/place-options/{option_id}/vote", response_model=MeetingRead)
+   392→async def vote_place_option(
+   393→    option_id: int,
+   394→    db: DbSession,
+   395→    user: CurrentUser,
+   396→) -> MeetingRead:
+   397→    """Vote for a place option (idempotent)."""
+   398→    option = await load_place_option_with_votes(db, option_id)
+   399→    if option is None:
+   400→        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Вариант не найден")
+   401→    meeting_id = option.meeting_id
+   402→    membership = await get_membership(db, meeting_id, user.id)
+   403→    _accepted_or_forbidden(membership)
+   404→    meeting = await load_meeting_with_option_votes(db, meeting_id)
+   405→    assert meeting is not None
+   406→    _voting_or_conflict(meeting)
+   407→    if meeting.selected_place_id is not None:
+   408→        raise HTTPException(
+   409→            status_code=status.HTTP_409_CONFLICT,
+   410→            detail="Голосование за место уже закрыто",
+   411→        )
+   412→
+   413→    already = any(v.user_id == user.id for v in option.votes)
+   414→    if not already:
+   415→        db.add(PlaceVote(place_option_id=option_id, user_id=user.id))
+   416→        await db.commit()
+   417→        db.expire_all()  # identity map кэширует коллекции — сбрасываем
+   418→    meeting = await load_meeting_with_option_votes(db, meeting_id)
+   419→    assert meeting is not None
+   420→    return build_meeting_read(meeting, user)
+   421→
+   422→
+   423→@router.delete("/place-options/{option_id}/vote", response_model=MeetingRead)
+   424→async def unvote_place_option(
+   425→    option_id: int,
+   426→    db: DbSession,
+   427→    user: CurrentUser,
+   428→) -> MeetingRead:
+   429→    """Remove the user's vote from a place option (idempotent)."""
+   430→    option = await load_place_option_with_votes(db, option_id)
+   431→    if option is None:
+   432→        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Вариант не найден")
+   433→    meeting_id = option.meeting_id
+   434→    membership = await get_membership(db, meeting_id, user.id)
+   435→    _accepted_or_forbidden(membership)
+   436→    meeting = await load_meeting_with_option_votes(db, meeting_id)
+   437→    assert meeting is not None
+   438→    _voting_or_conflict(meeting)
+   439→    if meeting.selected_place_id is not None:
+   440→        raise HTTPException(
+   441→            status_code=status.HTTP_409_CONFLICT,
+   442→            detail="Голосование за место уже закрыто",
+   443→        )
+   444→
+   445→    await db.execute(
+   446→        PlaceVote.__table__.delete().where(
+   447→            PlaceVote.place_option_id == option_id,
+   448→            PlaceVote.user_id == user.id,
+   449→        )
+   450→    )
+   451→    await db.commit()
+   452→    db.expire_all()  # identity map кэширует коллекции — сбрасываем
+   453→    meeting = await load_meeting_with_option_votes(db, meeting_id)
+   454→    assert meeting is not None
+   455→    return build_meeting_read(meeting, user)
+   456→
+   457→
+   458→@router.post("/{meeting_id}/close-place", response_model=MeetingRead)
+   459→async def close_place_voting(
+   460→    meeting_id: int,
+   461→    db: DbSession,
+   462→    user: CurrentUser,
+   463→) -> MeetingRead:
+   464→    """Organizer closes the place voting with the current results.
+   465→
+   466→    Winner = the option with the most votes; a tie is broken by the
+   467→    earliest created_at. Time voting (if any) keeps going.
+   468→    """
+   469→    membership = await get_membership(db, meeting_id, user.id)
+   470→    if membership.role != ParticipantRole.organizer:
+   471→        raise HTTPException(
+   472→            status_code=status.HTTP_403_FORBIDDEN,
+   473→            detail="Только организатор может закрыть голосование",
+   474→        )
+   475→    meeting = await load_meeting_with_option_votes(db, meeting_id)
+   476→    if meeting is None:
+   477→        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Встреча не найдена")
+   478→    _voting_or_conflict(meeting)
+   479→    if meeting.selected_place_id is not None:
+   480→        raise HTTPException(
+   481→            status_code=status.HTTP_409_CONFLICT,
+   482→            detail="Место уже выбрано",
+   483→        )
+   484→    if not meeting.place_options:
+   485→        raise HTTPException(
+   486→            status_code=status.HTTP_409_CONFLICT,
+   487→            detail="Нет вариантов места — добавить и выбрать нечего",
+   488→        )
+   489→
+   490→    winner = sorted(
+   491→        meeting.place_options,
+   492→        key=lambda o: (-len(o.votes), o.created_at),
+   493→    )[0]
+   494→    meeting.selected_place_id = winner.id
+   495→    await db.commit()
+   496→    db.expire_all()
+   497→    meeting = await load_meeting_with_option_votes(db, meeting_id)
+   498→    assert meeting is not None
+   499→    return build_meeting_read(meeting, user)
+   500→
+   501→
+   502→async def load_time_option_with_votes(db, option_id: int) -> TimeOption | None:
+   503→    stmt = (
+   504→        select(TimeOption)
+   505→        .where(TimeOption.id == option_id)
+   506→        .options(selectinload(TimeOption.votes))
+   507→    )
+   508→    return (await db.execute(stmt)).scalar_one_or_none()
+   509→
+   510→
+   511→def _time_voting_or_conflict(meeting: Meeting) -> None:
+   512→    if meeting.status != MeetingStatus.voting:
+   513→        raise HTTPException(
+   514→            status_code=status.HTTP_409_CONFLICT,
+   515→            detail="Голосование закрыто",
+   516→        )
+   517→    if meeting.selected_time_id is not None:
+   518→        raise HTTPException(
+   519→            status_code=status.HTTP_409_CONFLICT,
+   520→            detail="Голосование за время уже закрыто",
+   521→        )
+   522→
+   523→
+   524→@router.post("/{meeting_id}/time-options", response_model=MeetingRead, status_code=status.HTTP_201_CREATED)
+   525→async def add_time_option(
+   526→    meeting_id: int,
+   527→    payload: TimeOptionIn,
+   528→    db: DbSession,
+   529→    user: CurrentUser,
+   530→) -> MeetingRead:
+   531→    """Propose an extra time slot (organizer or when suggestions allowed)."""
+   532→    membership = await get_membership(db, meeting_id, user.id)
+   533→    _accepted_or_forbidden(membership)
+   534→    meeting = await load_meeting_with_option_votes(db, meeting_id)
+   535→    if meeting is None:
+   536→        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Встреча не найдена")
+   537→    _time_voting_or_conflict(meeting)
+   538→    if membership.role != ParticipantRole.organizer and not meeting.allow_suggestions:
+   539→        raise HTTPException(
+   540→            status_code=status.HTTP_403_FORBIDDEN,
+   541→            detail="Организатор запретил предлагать свои варианты",
+   542→        )
+   543→
+   544→    db.add(
+   545→        TimeOption(
+   546→            meeting_id=meeting_id,
+   547→            start_at=payload.start_at,
+   548→            proposed_by=user.id,
+   549→        )
+   550→    )
+   551→    await db.commit()
+   552→    db.expire_all()
+   553→    meeting = await load_meeting_with_option_votes(db, meeting_id)
+   554→    assert meeting is not None
+   555→    return build_meeting_read(meeting, user)
+   556→
+   557→
+   558→@router.post("/time-options/{option_id}/vote", response_model=MeetingRead)
+   559→async def vote_time_option(
+   560→    option_id: int,
+   561→    db: DbSession,
+   562→    user: CurrentUser,
+   563→) -> MeetingRead:
+   564→    """Vote for a time slot (idempotent)."""
+   565→    option = await load_time_option_with_votes(db, option_id)
+   566→    if option is None:
+   567→        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Вариант не найден")
+   568→    meeting_id = option.meeting_id
+   569→    membership = await get_membership(db, meeting_id, user.id)
+   570→    _accepted_or_forbidden(membership)
+   571→    meeting = await load_meeting_with_option_votes(db, meeting_id)
+   572→    assert meeting is not None
+   573→    _time_voting_or_conflict(meeting)
+   574→
+   575→    already = any(v.user_id == user.id for v in option.votes)
+   576→    if not already:
+   577→        db.add(TimeVote(time_option_id=option_id, user_id=user.id))
+   578→        await db.commit()
+   579→        db.expire_all()
+   580→    meeting = await load_meeting_with_option_votes(db, meeting_id)
+   581→    assert meeting is not None
+   582→    return build_meeting_read(meeting, user)
+   583→
+   584→
+   585→@router.delete("/time-options/{option_id}/vote", response_model=MeetingRead)
+   586→async def unvote_time_option(
+   587→    option_id: int,
+   588→    db: DbSession,
+   589→    user: CurrentUser,
+   590→) -> MeetingRead:
+   591→    """Remove the user's vote from a time slot (idempotent)."""
+   592→    option = await load_time_option_with_votes(db, option_id)
+   593→    if option is None:
+   594→        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Вариант не найден")
+   595→    meeting_id = option.meeting_id
+   596→    membership = await get_membership(db, meeting_id, user.id)
+   597→    _accepted_or_forbidden(membership)
+   598→    meeting = await load_meeting_with_option_votes(db, meeting_id)
+   599→    assert meeting is not None
+   600→    _time_voting_or_conflict(meeting)
+   601→
+   602→    await db.execute(
+   603→        TimeVote.__table__.delete().where(
+   604→            TimeVote.time_option_id == option_id,
+   605→            TimeVote.user_id == user.id,
+   606→        )
+   607→    )
+   608→    await db.commit()
+   609→    db.expire_all()
+   610→    meeting = await load_meeting_with_option_votes(db, meeting_id)
+   611→    assert meeting is not None
+   612→    return build_meeting_read(meeting, user)
+   613→
+   614→
+   615→@router.post("/{meeting_id}/close-time", response_model=MeetingRead)
+   616→async def close_time_voting(
+   617→    meeting_id: int,
+   618→    db: DbSession,
+   619→    user: CurrentUser,
+   620→) -> MeetingRead:
+   621→    """Organizer closes the time voting with the current results.
+   622→
+   623→    Winner = the slot with the most votes; a tie is broken by the
+   624→    earliest created_at.
+   625→    """
+   626→    membership = await get_membership(db, meeting_id, user.id)
+   627→    if membership.role != ParticipantRole.organizer:
+   628→        raise HTTPException(
+   629→            status_code=status.HTTP_403_FORBIDDEN,
+   630→            detail="Только организатор может закрыть голосование",
+   631→        )
+   632→    meeting = await load_meeting_with_option_votes(db, meeting_id)
+   633→    if meeting is None:
+   634→        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Встреча не найдена")
+   635→    if meeting.status != MeetingStatus.voting:
+   636→        raise HTTPException(
+   637→            status_code=status.HTTP_409_CONFLICT,
+   638→            detail="Голосование закрыто",
+   639→        )
+   640→    if meeting.selected_time_id is not None:
+   641→        raise HTTPException(
+   642→            status_code=status.HTTP_409_CONFLICT,
+   643→            detail="Время уже выбрано",
+   644→        )
+   645→    if not meeting.time_options:
+   646→        raise HTTPException(
+   647→            status_code=status.HTTP_409_CONFLICT,
+   648→            detail="Нет вариантов времени — добавить и выбрать нечего",
+   649→        )
+   650→
+   651→    winner = sorted(
+   652→        meeting.time_options,
+   653→        key=lambda o: (-len(o.votes), o.created_at),
+   654→    )[0]
+   655→    meeting.selected_time_id = winner.id
+   656→    await db.commit()
+   657→    db.expire_all()
+   658→    meeting = await load_meeting_with_option_votes(db, meeting_id)
+   659→    assert meeting is not None
+   660→    return build_meeting_read(meeting, user)
+   661→
+   662→
+   663→@router.post("/{meeting_id}/finalize", response_model=MeetingRead)
+   664→async def finalize_meeting(
+   665→    meeting_id: int,
+   666→    db: DbSession,
+   667→    user: CurrentUser,
+   668→) -> MeetingRead:
+   669→    """Organizer finalizes the meeting: voting -> scheduled.
+   670→
+   671→    Requires the place to be chosen; if the meeting has time slots,
+   672→    a time must be chosen too.
+   673→    """
+   674→    membership = await get_membership(db, meeting_id, user.id)
+   675→    if membership.role != ParticipantRole.organizer:
+   676→        raise HTTPException(
+   677→            status_code=status.HTTP_403_FORBIDDEN,
+   678→            detail="Только организатор может назначить встречу",
+   679→        )
+   680→    meeting = await load_meeting_with_option_votes(db, meeting_id)
+   681→    if meeting is None:
+   682→        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Встреча не найдена")
+   683→    if meeting.status != MeetingStatus.voting:
+   684→        raise HTTPException(
+   685→            status_code=status.HTTP_409_CONFLICT,
+   686→            detail="Встреча уже не в статусе голосования",
+   687→        )
+   688→    if meeting.selected_place_id is None:
+   689→        raise HTTPException(
+   690→            status_code=status.HTTP_409_CONFLICT,
+   691→            detail="Сначала закройте голосование за место",
+   692→        )
+   693→    if meeting.time_options and meeting.selected_time_id is None:
+   694→        raise HTTPException(
+   695→            status_code=status.HTTP_409_CONFLICT,
+   696→            detail="Сначала закройте голосование за время",
+   697→        )
+   698→
+   699→    meeting.status = MeetingStatus.scheduled
+   700→    await db.commit()
+   701→    db.expire_all()
+   702→    meeting = await load_meeting_with_option_votes(db, meeting_id)
+   703→    assert meeting is not None
+   704→    return build_meeting_read(meeting, user)
+   705→
+   706→
+   707→@router.get("", response_model=list[MeetingShort])
+   708→async def list_meetings(
+   709→    db: DbSession,
+   710→    user: CurrentUser,
+   711→    scope: str = Query(
+   712→        default="upcoming",
+   713→        pattern="^(upcoming|past)$",
+   714→        description="Какая вкладка: предстоящие или прошедшие",
+   715→    ),
+   716→) -> list[MeetingShort]:
+   717→    """Meetings where the current user is a participant, newest first.
+   718→
+   719→    `votes_count` = сколько участников уже отдали хотя бы один голос
+   720→    (за место или время); `votes_total` = сколько участников всего.
+   721→    """
+   722→    stmt = (
+   723→        select(Meeting)
+   724→        .join(MeetingParticipant, MeetingParticipant.meeting_id == Meeting.id)
+   725→        .where(
+   726→            MeetingParticipant.user_id == user.id,
+   727→            MeetingParticipant.invite_status == InviteStatus.accepted,
+   728→            Meeting.status.in_(SCOPE_STATUSES[scope]),
+   729→        )
+   730→        .options(
+   731→            selectinload(Meeting.participants).selectinload(MeetingParticipant.user),
+   732→            selectinload(Meeting.place_options).selectinload(PlaceOption.votes),
+   733→            selectinload(Meeting.time_options).selectinload(TimeOption.votes),
+   734→        )
+   735→        .order_by(Meeting.created_at.desc())
+   736→    )
+   737→    meetings = (await db.execute(stmt)).scalars().unique().all()
+   738→
+   739→    result: list[MeetingShort] = []
+   740→    for meeting in meetings:
+   741→        active = [
+   742→            p for p in meeting.participants if p.invite_status != InviteStatus.declined
+   743→        ]
+   744→        active_ids = {p.user_id for p in active}
+   745→        voted_ids = {v.user_id for o in meeting.place_options for v in o.votes} | {
+   746→            v.user_id for o in meeting.time_options for v in o.votes
+   747→        }
+   748→        result.append(
+   749→            MeetingShort(
+   750→                id=meeting.id,
+   751→                title=meeting.title,
+   752→                status=meeting.status,
+   753→                participants_count=len(active),
+   754→                votes_count=len(voted_ids & active_ids),
+   755→                votes_total=len(active),
+   756→                selected_place_name=(
+   757→                    meeting.selected_place.name if meeting.selected_place else None
+   758→                ),
+   759→                selected_time=meeting.selected_time.start_at if meeting.selected_time else None,
+   760→                participants=[UserBrief.model_validate(p.user) for p in active],
+   761→            )
+   762→        )
+   763→    return result
+   764→

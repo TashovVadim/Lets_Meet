@@ -1,0 +1,39 @@
+name: lets-meet
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: lets-meet-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-letsmeet}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-letsmeet_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-letsmeet}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-letsmeet} -d ${POSTGRES_DB:-letsmeet}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+    container_name: lets-meet-backend
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://letsmeet:letsmeet_dev_password@db:5432/letsmeet}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8081,http://10.0.2.2:8081}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      SECRET_KEY: ${SECRET_KEY:-change-me-to-a-long-random-string}
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+
+volumes:
+  postgres_data:

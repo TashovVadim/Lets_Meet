@@ -1,0 +1,39 @@
+{
+  "expo": {
+    "name": "Let's Meet",
+    "slug": "lets-meet",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "scheme": "letsmeet",
+    "userInterfaceStyle": "light",
+    "backgroundColor": "#F8F9FC",
+    "platforms": [
+      "ios",
+      "android",
+      "web"
+    ],
+    "icon": "./assets/icon.png",
+    "android": {
+      "package": "com.letsmeet.app",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#F0604F"
+      },
+      "versionCode": 1
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-icon.png",
+          "resizeMode": "contain",
+          "backgroundColor": "#F8F9FC"
+        }
+      ]
+    ],
+    "experiments": {
+      "typedRoutes": false
+    }
+  }
+}

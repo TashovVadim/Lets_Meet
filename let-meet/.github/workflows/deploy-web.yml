@@ -1,0 +1,89 @@
+name: Deploy web (GitHub Pages)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: Install dependencies
+        working-directory: mobile
+        run: npm ci
+
+      - name: Check API_URL variable is set
+        run: |
+          if [ -z "${{ vars.API_URL }}" ]; then
+            echo "::error::Repository variable API_URL is not set."
+            echo "       Settings -> Secrets and variables -> Actions -> Variables -> New repository variable"
+            echo "       Name: API_URL, Value: https://<your-backend-host>/api"
+            exit 1
+          fi
+
+      - name: Compute base path
+        id: base
+        run: |
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          OWNER="${GITHUB_REPOSITORY%/*}"
+          # Site at https://<owner>.github.io/<repo>/; root only for <owner>.github.io repos
+          if [ "$REPO_NAME" = "${OWNER}.github.io" ]; then
+            echo "path=" >> "$GITHUB_OUTPUT"
+          else
+            echo "path=/$REPO_NAME" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Patch app.json baseUrl (GitHub Pages sub-path)
+        working-directory: mobile
+        env:
+          BASE_PATH: ${{ steps.base.outputs.path }}
+        run: |
+          node -e "
+            const fs = require('fs');
+            const j = JSON.parse(fs.readFileSync('app.json', 'utf8'));
+            j.expo.experiments = j.expo.experiments || {};
+            j.expo.experiments.baseUrl = process.env.BASE_PATH;
+            fs.writeFileSync('app.json', JSON.stringify(j, null, 2));
+            console.log('baseUrl =', process.env.BASE_PATH || '(root)');
+          "
+
+      - name: Export web build
+        working-directory: mobile
+        env:
+          EXPO_PUBLIC_API_URL: ${{ vars.API_URL }}
+        run: npx expo export --platform web
+
+      - name: Verify build output
+        run: test -f mobile/dist/index.html
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: mobile/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
